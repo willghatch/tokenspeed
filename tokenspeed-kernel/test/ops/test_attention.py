@@ -295,6 +295,166 @@ def test_mha_decode_with_kvcache(
     assert out.shape == q.shape
 
 
+def _mha_decode_reference(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    window_left: int,
+    sinks: torch.Tensor | None,
+) -> torch.Tensor:
+    batch_size, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_cache.shape[2]
+    group_size = num_q_heads // num_kv_heads
+    softmax_scale = 1.0 / math.sqrt(head_dim)
+    refs = []
+    for batch_idx in range(batch_size):
+        cache_len = int(cache_seqlens[batch_idx].item())
+        kv_start = max(0, cache_len - window_left) if window_left >= 0 else 0
+        batch_refs = []
+        for q_head in range(num_q_heads):
+            kv_head = q_head // group_size
+            keys = []
+            values = []
+            for pos in range(kv_start, cache_len):
+                page = page_table[batch_idx, pos // k_cache.shape[1]]
+                offset = pos % k_cache.shape[1]
+                keys.append(k_cache[page, offset, kv_head])
+                values.append(v_cache[page, offset, kv_head])
+            k = torch.stack(keys).float()
+            v = torch.stack(values).float()
+            scores = (q[batch_idx, q_head].float() @ k.T) * softmax_scale
+            if sinks is not None:
+                scores = torch.cat([scores, sinks[q_head].float()[None]])
+                v = torch.cat([v, torch.zeros(1, head_dim, device=v.device)], dim=0)
+            batch_refs.append((torch.softmax(scores, dim=-1) @ v).to(q.dtype))
+        refs.append(torch.stack(batch_refs))
+    return torch.stack(refs)
+
+
+@pytest.mark.skipif(
+    not platform.is_cdna4,
+    reason="Gluon GFX950 decode correctness test requires AMD CDNA4.",
+)
+@pytest.mark.parametrize(
+    "batch_size,max_cache_seqlen,prefix_seqlens",
+    [
+        pytest.param(4, 256, [63, 129, 17, 191], id="direct-short-batch4"),
+        pytest.param(1, 4096, [4095], id="split-long-batch1"),
+    ],
+)
+@pytest.mark.parametrize("has_sink", [False, True], ids=["no-sink", "sink"])
+@pytest.mark.parametrize("window_left", [-1, 96], ids=["full", "sliding"])
+def test_gfx950_mha_decode_gluon_matches_reference(
+    device: str,
+    batch_size: int,
+    max_cache_seqlen: int,
+    prefix_seqlens: list[int],
+    has_sink: bool,
+    window_left: int,
+) -> None:
+    dtype = torch.float16
+    page_size = 64
+    head_dim = 64
+    num_q_heads = 8
+    num_kv_heads = 2
+    cache_seqlens = torch.tensor(prefix_seqlens, device=device, dtype=torch.int32) + 1
+    num_blocks_per_seq = (cache_seqlens + page_size - 1) // page_size
+    max_num_blocks_per_seq = (max_cache_seqlen + page_size - 1) // page_size
+    total_num_blocks = int(num_blocks_per_seq.sum().item())
+
+    q = torch.randn(batch_size, num_q_heads, head_dim, device=device, dtype=dtype)
+    page_table = torch.zeros(
+        batch_size,
+        max_num_blocks_per_seq,
+        device=device,
+        dtype=torch.int32,
+    )
+    next_block = 0
+    for batch_idx, num_blocks in enumerate(num_blocks_per_seq.tolist()):
+        page_table[batch_idx, :num_blocks] = torch.arange(
+            next_block,
+            next_block + num_blocks,
+            device=device,
+            dtype=torch.int32,
+        )
+        next_block += num_blocks
+
+    k_cache = torch.zeros(
+        total_num_blocks,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        device=device,
+        dtype=dtype,
+    )
+    v_cache = torch.zeros_like(k_cache)
+    for batch_idx, total_kv_len in enumerate(cache_seqlens.tolist()):
+        for block_idx in range(int(num_blocks_per_seq[batch_idx].item())):
+            physical_block = int(page_table[batch_idx, block_idx].item())
+            block_start = block_idx * page_size
+            tokens_in_block = min(page_size, total_kv_len - block_start)
+            if tokens_in_block > 0:
+                k_cache[physical_block, :tokens_in_block] = torch.randn(
+                    tokens_in_block,
+                    num_kv_heads,
+                    head_dim,
+                    device=device,
+                    dtype=dtype,
+                )
+                v_cache[physical_block, :tokens_in_block] = torch.randn(
+                    tokens_in_block,
+                    num_kv_heads,
+                    head_dim,
+                    device=device,
+                    dtype=dtype,
+                )
+    sinks = torch.randn(num_q_heads, device=device, dtype=dtype) if has_sink else None
+
+    out = mha_decode_with_kvcache(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        max_seqlen_k=max_cache_seqlen,
+        window_left=window_left,
+        sinks=sinks,
+        solution="gluon",
+    )
+    ref = _mha_decode_reference(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        window_left=window_left,
+        sinks=sinks,
+    )
+
+    torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
+
+
+@pytest.mark.skipif(
+    not platform.is_cdna4,
+    reason="Gluon GFX950 decode config test requires AMD CDNA4.",
+)
+def test_gfx950_mha_decode_selects_single_split_for_short_direct_path(
+    device: str,
+) -> None:
+    from tokenspeed_kernel_amd.ops.attention.gluon.mha_decode_fp16_gfx950 import (
+        get_config,
+    )
+
+    q = torch.empty(4, 8, 64, device=device, dtype=torch.float16)
+    k_cache = torch.empty(128, 64, 2, 64, device=device, dtype=torch.float16)
+
+    config = get_config(q=q, k_cache=k_cache, max_seqlen_k=2048, window_left=-1)
+
+    assert config.num_kv_splits == 1
+
+
 @pytest.mark.parametrize(
     "dtype,num_heads,qk_head_dim,v_head_dim",
     [

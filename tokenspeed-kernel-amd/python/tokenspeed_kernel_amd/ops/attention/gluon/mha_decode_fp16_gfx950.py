@@ -39,6 +39,7 @@ cdna4 = gl.amd.cdna4
 async_copy = cdna4.async_copy
 cdiv = gl.cdiv
 _GFX950_SM_COUNT = 256
+_SLIDING_SPLIT_MIN_TOKENS = 2048
 
 
 # ===-----------------------------------------------------------------------===#
@@ -117,7 +118,7 @@ class AttentionConfig:
             [[512, 8]], [BLOCK_N, HEAD_DIM], [1, 0]
         )
         v_smem_layout = gl.PaddedSharedLayout.with_identity_for(
-            [[512, 32]], [BLOCK_N, HEAD_DIM], [1, 0]
+            [[512, 8]], [BLOCK_N, HEAD_DIM], [1, 0]
         )
 
         self.SM_SCALE = gl.constexpr(SM_SCALE)
@@ -371,6 +372,13 @@ class AttentionProgram:
     @gluon.jit
     def apply_kv_mask(self, qk, start_n):
         cfg = self.cfg
+        if cfg.IS_SLIDING:
+            if cfg.WINDOW_LEFT <= 2048:
+                if start_n >= self.kv_start and start_n + cfg.BLOCK_N <= self.split_end:
+                    return qk
+        else:
+            if start_n + cfg.BLOCK_N <= self.split_end:
+                return qk
         offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(0, cfg.qk_layout))
         tokens = start_n + offs_n[None, :]
         mask = (tokens >= self.kv_start) & (tokens < self.split_end)
@@ -526,7 +534,7 @@ def _mha_decode_fp16(
 
 
 @gluon.jit
-def _mha_decode_sliding_fp16(
+def _mha_decode_direct_fp16(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
@@ -583,19 +591,25 @@ def _mha_decode_sliding_fp16(
     q = program.load_q()
     m_i, l_i, acc, sink_log2 = program.init_state(sink_ptr, HAS_SINK)
 
-    for start_n in range(program.split_start, program.split_end, cfg.BLOCK_N):
-        physical_page = program.load_page(start_n)
-        program.issue_load_k(physical_page, k_smem)
-        program.issue_load_v(physical_page, v_smem)
-        async_copy.wait_group(1)
-        k = program.shared_load_k(k_smem)
-        qk = program.compute_qk(q, k)
-        qk = program.apply_kv_mask(qk, start_n)
-        p, m_i, l_i, acc = program.softmax(qk, m_i, l_i, acc)
+    physical_page = program.load_page(program.split_start)
 
-        async_copy.wait_group(0)
-        v = program.shared_load_v(v_smem)
-        acc = program.compute_pv(p, v, acc)
+    for start_n in range(program.split_start, program.split_end, cfg.BLOCK_N):
+        with gl.amd.warp_pipeline_stage("load", priority=1):
+            program.issue_load_k(physical_page, k_smem)
+            program.issue_load_v(physical_page, v_smem)
+            physical_page = program.load_page(start_n + cfg.BLOCK_N)
+
+        with gl.amd.warp_pipeline_stage("qk_softmax", priority=0):
+            async_copy.wait_group(1)
+            k = program.shared_load_k(k_smem)
+            qk = program.compute_qk(q, k)
+            qk = program.apply_kv_mask(qk, start_n)
+            p, m_i, l_i, acc = program.softmax(qk, m_i, l_i, acc)
+
+        with gl.amd.warp_pipeline_stage("pv", priority=1):
+            async_copy.wait_group(0)
+            v = program.shared_load_v(v_smem)
+            acc = program.compute_pv(p, v, acc)
 
     l_i = program.apply_sinks(l_i, m_i, sink_log2, HAS_SINK)
     program.store_output(acc, l_i)
@@ -617,6 +631,8 @@ def _mha_decode_reduce_fp16(
     HEAD_DIM: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
+    IS_SLIDING: gl.constexpr,
+    WINDOW_LEFT: gl.constexpr,
     HAS_SINK: gl.constexpr,
 ):
     cfg = AttentionConfig(
@@ -629,14 +645,19 @@ def _mha_decode_reduce_fp16(
         HEAD_DIM,
         BLOCK_M,
         BLOCK_N,
-        False,  # IS_SLIDING
-        -1,  # WINDOW_LEFT
+        IS_SLIDING,
+        WINDOW_LEFT,
         InputStrides(1, 1, 1),
     )
     batch = gl.program_id(0)
     q_head = gl.program_id(1)
     cache_len = gl.load(cache_seqlens_ptr + batch)
-    first_page = 0
+    if cfg.IS_SLIDING:
+        window_len = min(cache_len, cfg.WINDOW_LEFT)
+        kv_start = cache_len - window_len
+    else:
+        kv_start = cache_len - cache_len
+    first_page = kv_start // cfg.PAGE_SIZE
     end_page = cdiv(cache_len, cfg.PAGE_SIZE)
     num_pages = end_page - first_page
     pages_per_split = cdiv(num_pages, cfg.NUM_KV_SPLITS)
@@ -686,6 +707,7 @@ def _select_num_kv_splits(
     num_groups: int,
     num_pages: int,
     sm_count: int,
+    is_sliding: bool = False,
 ) -> int:
     """Pick num_kv_splits to balance occupancy against reduce overhead.
 
@@ -693,11 +715,15 @@ def _select_num_kv_splits(
     work-groups. Too few splits under-fill the machine at low batch; too many
     leave each split with a handful of pages, so the reduce kernel dominates.
 
-    Return the smaller of two candidate counts: splits_for_occupancy (enough to
+    Batch-heavy or short full-attention shapes use one split so the stage-1
+    kernel can write the final output directly. Other attention shapes
+    return the smaller of two candidate counts: splits_for_occupancy (enough to
     fill ~wave_target waves of CUs) and splits_for_pages (~min_pages_per_split
     pages per split), with the pages candidate clamped to [min_page_splits,
-    max_page_splits] so a short context still splits without launching empty work
-    and a long one does not over-split where reduce cost outgrows the decode win.
+    max_page_splits] so a long context does not over-split where reduce cost
+    outgrows the decode win. The reduce kernel pads split tiles up to a power of
+    two, so non-power-of-two candidates are rounded down to avoid launching
+    splits that increase reduce padding pressure.
     """
     wave_target = 2
     min_pages_per_split = 2
@@ -705,6 +731,9 @@ def _select_num_kv_splits(
     max_page_splits = 32
 
     base_ctas = batch * num_kv_heads * num_groups
+    if not is_sliding and num_pages <= 32:
+        return 1
+
     target_ctas = sm_count * wave_target
     splits_for_occupancy = (target_ctas + base_ctas - 1) // base_ctas
 
@@ -714,7 +743,18 @@ def _select_num_kv_splits(
         splits_for_pages = min_page_splits
     if splits_for_pages > max_page_splits:
         splits_for_pages = max_page_splits
-    return min(splits_for_occupancy, splits_for_pages)
+    selected_splits = min(splits_for_occupancy, splits_for_pages)
+    if selected_splits <= 1:
+        return selected_splits
+    return 1 << (selected_splits.bit_length() - 1)
+
+
+def _select_block_m(group_size: int) -> int:
+    if group_size == 8:
+        return 8
+    if group_size >= 32:
+        return 32
+    return 16
 
 
 class LaunchConfig(NamedTuple):
@@ -740,9 +780,9 @@ def get_config(
 ) -> LaunchConfig:
     head_dim = q.shape[2]
     page_size = k_cache.shape[1]
-    block_m = 16
     block_n = 64
     group_size = q.shape[1] // k_cache.shape[2]
+    block_m = _select_block_m(group_size)
     num_groups = math.ceil(group_size / block_m)
     is_sliding = window_left >= 0
     window_left = window_left if is_sliding else -1
@@ -755,6 +795,7 @@ def get_config(
         num_groups=num_groups,
         num_pages=num_pages,
         sm_count=_GFX950_SM_COUNT,
+        is_sliding=is_sliding,
     )
     return LaunchConfig(
         num_q_heads=q.shape[1],
@@ -791,14 +832,20 @@ def gluon_mha_decode_fp16_gfx950(
         max_seqlen_k=max_seqlen_k,
         window_left=window_left,
     )
+    effective_seqlen_k = (
+        min(max_seqlen_k, config.window_left) if config.is_sliding else max_seqlen_k
+    )
+    use_split_k = config.num_kv_splits > 1 and (
+        (not config.is_sliding) or effective_seqlen_k >= _SLIDING_SPLIT_MIN_TOKENS
+    )
 
     batch = q.shape[0]
     output = torch.empty(q.shape, device=q.device, dtype=q.dtype)
 
-    if config.is_sliding:
-        # No split-k for sliding window attention
+    if not use_split_k:
+        # Direct output avoids split/reduce overhead when split-k is not selected.
         grid = (batch, config.num_kv_heads * config.num_groups, 1)
-        _mha_decode_sliding_fp16[grid](
+        _mha_decode_direct_fp16[grid](
             q,
             k_cache,
             v_cache,
@@ -823,7 +870,6 @@ def gluon_mha_decode_fp16_gfx950(
             num_warps=1,
         )
     else:
-        # Always use split-k for full attention
         mid_o = torch.empty(
             (batch, config.num_q_heads, config.num_kv_splits, config.head_dim),
             device=q.device,
@@ -883,6 +929,8 @@ def gluon_mha_decode_fp16_gfx950(
             config.head_dim,
             config.block_m,
             config.block_n,
+            config.is_sliding,
+            config.window_left,
             has_sink,
             num_warps=1,
         )
