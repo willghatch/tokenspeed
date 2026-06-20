@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import NamedTuple
 
 import torch
@@ -39,6 +40,11 @@ cdna4 = gl.amd.cdna4
 async_copy = cdna4.async_copy
 cdiv = gl.cdiv
 _GFX950_SM_COUNT = 256
+_BUFFERING_ENV = "TOKENSPEED_MHA_DECODE_BUFFERING"
+_DOUBLE_BUFFER_ENV = "TOKENSPEED_MHA_DECODE_DOUBLE_BUFFER"
+_DOUBLE_BUFFER_MIN_PAGES_ENV = "TOKENSPEED_MHA_DECODE_DOUBLE_BUFFER_MIN_PAGES_PER_SPLIT"
+_TRIPLE_BUFFER_ENV = "TOKENSPEED_MHA_DECODE_TRIPLE_BUFFER"
+_TRIPLE_BUFFER_MIN_PAGES_ENV = "TOKENSPEED_MHA_DECODE_TRIPLE_BUFFER_MIN_PAGES_PER_SPLIT"
 
 
 # ===-----------------------------------------------------------------------===#
@@ -119,7 +125,6 @@ class AttentionConfig:
         v_smem_layout = gl.PaddedSharedLayout.with_identity_for(
             [[512, 32]], [BLOCK_N, HEAD_DIM], [1, 0]
         )
-
         self.SM_SCALE = gl.constexpr(SM_SCALE)
         self.PAGE_TABLE_STRIDE = gl.constexpr(PAGE_TABLE_STRIDE)
         self.PAGE_SIZE = gl.constexpr(PAGE_SIZE)
@@ -378,6 +383,11 @@ class AttentionProgram:
 
     @gluon.jit
     def softmax(self, qk, m_i, l_i, acc):
+        p, alpha, m_new = self.softmax_part0(qk, m_i)
+        return self.softmax_part1(acc, l_i, p, alpha, m_new)
+
+    @gluon.jit
+    def softmax_part0(self, qk, m_i):
         cfg = self.cfg
         row_max = max(qk, axis=1)
         row_max = gl.convert_layout(row_max, gl.SliceLayout(1, cfg.pv_layout))
@@ -387,6 +397,11 @@ class AttentionProgram:
         p = gl.exp2(qk_shifted)
         m_diff = m_i * cfg.SM_SCALE - m_new_scaled
         alpha = gl.exp2(m_diff)
+        return p, alpha, m_new
+
+    @gluon.jit
+    def softmax_part1(self, acc, l_i, p, alpha, m_new):
+        cfg = self.cfg
         l_ij = gl.sum(p, axis=1)
         l_i = l_i * alpha + l_ij
         acc = acc * alpha[:, None]
@@ -521,6 +536,298 @@ def _mha_decode_fp16(
             async_copy.wait_group(0)
             v = program.shared_load_v(v_smem)
             acc = program.compute_pv(p, v, acc)
+
+    program.store_split(acc, l_i, m_i)
+
+
+@gluon.jit
+def _mha_decode_fp16_double_buffer(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    page_table_ptr,
+    cache_seqlens_ptr,
+    mid_o_ptr,
+    mid_lse_ptr,
+    Q_STRIDE_B: gl.constexpr,
+    Q_STRIDE_H: gl.constexpr,
+    Q_STRIDE_D: gl.constexpr,
+    SM_SCALE: gl.constexpr,
+    PAGE_TABLE_STRIDE: gl.constexpr,
+    PAGE_SIZE: gl.constexpr,
+    NUM_KV_SPLITS: gl.constexpr,
+    NUM_Q_HEADS: gl.constexpr,
+    NUM_KV_HEADS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    IS_SLIDING: gl.constexpr,
+    WINDOW_LEFT: gl.constexpr,
+):
+    cfg = AttentionConfig(
+        SM_SCALE,
+        PAGE_TABLE_STRIDE,
+        PAGE_SIZE,
+        NUM_KV_SPLITS,
+        NUM_Q_HEADS,
+        NUM_KV_HEADS,
+        HEAD_DIM,
+        BLOCK_M,
+        BLOCK_N,
+        IS_SLIDING,
+        WINDOW_LEFT,
+        InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+    )
+    program = AttentionProgram.create(
+        cfg,
+        q_ptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        page_table_ptr,
+        cache_seqlens_ptr,
+        mid_o_ptr,
+        mid_lse_ptr,
+    )
+    NUM_BUFFERS: gl.constexpr = 2
+    WAIT_K: gl.constexpr = 2 * NUM_BUFFERS - 1
+    WAIT_V: gl.constexpr = 2 * NUM_BUFFERS - 2
+    k_smem = gl.allocate_shared_memory(
+        k_cache_ptr.dtype.element_ty,
+        [NUM_BUFFERS, cfg.BLOCK_N, cfg.HEAD_DIM],
+        cfg.k_smem_layout,
+    )
+    v_smem = gl.allocate_shared_memory(
+        v_cache_ptr.dtype.element_ty,
+        [NUM_BUFFERS, cfg.BLOCK_N, cfg.HEAD_DIM],
+        cfg.v_smem_layout,
+    )
+
+    q = program.load_q()
+    m_i, l_i, acc, sink_log2 = program.init_state(q_ptr, False)
+
+    for prologue_slot in gl.static_range(NUM_BUFFERS):
+        start_n = program.split_start + prologue_slot * cfg.BLOCK_N
+        physical_page = program.load_page(start_n)
+        program.issue_load_k(physical_page, k_smem.index(prologue_slot))
+        program.issue_load_v(physical_page, v_smem.index(prologue_slot))
+
+    page_refill = program.load_page(program.split_start + NUM_BUFFERS * cfg.BLOCK_N)
+    page_next = program.load_page(program.split_start + (NUM_BUFFERS + 1) * cfg.BLOCK_N)
+    tile_idx = 0
+    drain_start = program.split_start
+    steady_end = program.split_end - NUM_BUFFERS * cfg.BLOCK_N
+
+    for start_n in range(program.split_start, steady_end, cfg.BLOCK_N):
+        slot_idx = tile_idx % NUM_BUFFERS
+        future_start = start_n + NUM_BUFFERS * cfg.BLOCK_N
+
+        ## group l2r_k: N+0
+        async_copy.wait_group(WAIT_K)
+        k = program.shared_load_k(k_smem.index(slot_idx))
+
+        ## group g2l_k: N+2
+        program.issue_load_k(page_refill, k_smem.index(slot_idx))
+
+        ## group compute_qk: N+0
+        qk = program.compute_qk(q, k)
+
+        ## group softmax_pre_v: N+0
+        qk = program.apply_kv_mask(qk, start_n)
+        p, alpha, m_new = program.softmax_part0(qk, m_i)
+
+        ## group l2r_v: N+0
+        async_copy.wait_group(WAIT_V)
+        v = program.shared_load_v(v_smem.index(slot_idx))
+
+        ## group softmax_post_v: N+0
+        p, m_i, l_i, acc = program.softmax_part1(acc, l_i, p, alpha, m_new)
+
+        ## group compute_pv: N+0
+        acc = program.compute_pv(p, v, acc)
+
+        ## group g2l_v: N+2
+        program.issue_load_v(page_refill, v_smem.index(slot_idx))
+
+        ## group advance_page: N+3
+        page_refill = page_next
+
+        ## group g2r_page: N+4
+        page_next = program.load_page(future_start + 2 * cfg.BLOCK_N)
+
+        tile_idx += 1
+        drain_start = start_n + cfg.BLOCK_N
+
+    for drain_i in gl.static_range(NUM_BUFFERS):
+        start_n = drain_start + drain_i * cfg.BLOCK_N
+        drain_slot = (tile_idx + drain_i) % NUM_BUFFERS
+
+        ## group l2r_k: N+0
+        async_copy.wait_group(2 * (NUM_BUFFERS - drain_i) - 1)
+        k = program.shared_load_k(k_smem.index(drain_slot))
+
+        ## group compute_qk: N+0
+        qk = program.compute_qk(q, k)
+
+        ## group softmax_pre_v: N+0
+        qk = program.apply_kv_mask(qk, start_n)
+        p, alpha, m_new = program.softmax_part0(qk, m_i)
+
+        ## group l2r_v: N+0
+        async_copy.wait_group(2 * (NUM_BUFFERS - drain_i) - 2)
+        v = program.shared_load_v(v_smem.index(drain_slot))
+
+        ## group softmax_post_v: N+0
+        p, m_i, l_i, acc = program.softmax_part1(acc, l_i, p, alpha, m_new)
+
+        ## group compute_pv: N+0
+        acc = program.compute_pv(p, v, acc)
+
+    program.store_split(acc, l_i, m_i)
+
+
+@gluon.jit
+def _mha_decode_fp16_triple_buffer(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    page_table_ptr,
+    cache_seqlens_ptr,
+    mid_o_ptr,
+    mid_lse_ptr,
+    Q_STRIDE_B: gl.constexpr,
+    Q_STRIDE_H: gl.constexpr,
+    Q_STRIDE_D: gl.constexpr,
+    SM_SCALE: gl.constexpr,
+    PAGE_TABLE_STRIDE: gl.constexpr,
+    PAGE_SIZE: gl.constexpr,
+    NUM_KV_SPLITS: gl.constexpr,
+    NUM_Q_HEADS: gl.constexpr,
+    NUM_KV_HEADS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    IS_SLIDING: gl.constexpr,
+    WINDOW_LEFT: gl.constexpr,
+):
+    cfg = AttentionConfig(
+        SM_SCALE,
+        PAGE_TABLE_STRIDE,
+        PAGE_SIZE,
+        NUM_KV_SPLITS,
+        NUM_Q_HEADS,
+        NUM_KV_HEADS,
+        HEAD_DIM,
+        BLOCK_M,
+        BLOCK_N,
+        IS_SLIDING,
+        WINDOW_LEFT,
+        InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+    )
+    program = AttentionProgram.create(
+        cfg,
+        q_ptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        page_table_ptr,
+        cache_seqlens_ptr,
+        mid_o_ptr,
+        mid_lse_ptr,
+    )
+    NUM_BUFFERS: gl.constexpr = 3
+    # Gluon's padded shared layout requires power-of-two leading dimensions.
+    NUM_ALLOC_BUFFERS: gl.constexpr = 4
+    WAIT_K: gl.constexpr = 2 * NUM_BUFFERS - 1
+    WAIT_V: gl.constexpr = 2 * NUM_BUFFERS - 2
+    k_smem = gl.allocate_shared_memory(
+        k_cache_ptr.dtype.element_ty,
+        [NUM_ALLOC_BUFFERS, cfg.BLOCK_N, cfg.HEAD_DIM],
+        cfg.k_smem_layout,
+    )
+    v_smem = gl.allocate_shared_memory(
+        v_cache_ptr.dtype.element_ty,
+        [NUM_ALLOC_BUFFERS, cfg.BLOCK_N, cfg.HEAD_DIM],
+        cfg.v_smem_layout,
+    )
+
+    q = program.load_q()
+    m_i, l_i, acc, sink_log2 = program.init_state(q_ptr, False)
+
+    for prologue_slot in gl.static_range(NUM_BUFFERS):
+        start_n = program.split_start + prologue_slot * cfg.BLOCK_N
+        physical_page = program.load_page(start_n)
+        program.issue_load_k(physical_page, k_smem.index(prologue_slot))
+        program.issue_load_v(physical_page, v_smem.index(prologue_slot))
+
+    page_refill = program.load_page(program.split_start + NUM_BUFFERS * cfg.BLOCK_N)
+    page_next = program.load_page(program.split_start + (NUM_BUFFERS + 1) * cfg.BLOCK_N)
+    tile_idx = 0
+    drain_start = program.split_start
+    steady_end = program.split_end - NUM_BUFFERS * cfg.BLOCK_N
+
+    for start_n in range(program.split_start, steady_end, cfg.BLOCK_N):
+        slot_idx = tile_idx % NUM_BUFFERS
+        future_start = start_n + NUM_BUFFERS * cfg.BLOCK_N
+
+        ## group l2r_k: N+0
+        async_copy.wait_group(WAIT_K)
+        k = program.shared_load_k(k_smem.index(slot_idx))
+
+        ## group g2l_k: N+3
+        program.issue_load_k(page_refill, k_smem.index(slot_idx))
+
+        ## group compute_qk: N+0
+        qk = program.compute_qk(q, k)
+
+        ## group softmax_pre_v: N+0
+        qk = program.apply_kv_mask(qk, start_n)
+        p, alpha, m_new = program.softmax_part0(qk, m_i)
+
+        ## group l2r_v: N+0
+        async_copy.wait_group(WAIT_V)
+        v = program.shared_load_v(v_smem.index(slot_idx))
+
+        ## group softmax_post_v: N+0
+        p, m_i, l_i, acc = program.softmax_part1(acc, l_i, p, alpha, m_new)
+
+        ## group compute_pv: N+0
+        acc = program.compute_pv(p, v, acc)
+
+        ## group g2l_v: N+3
+        program.issue_load_v(page_refill, v_smem.index(slot_idx))
+
+        ## group advance_page: N+4
+        page_refill = page_next
+
+        ## group g2r_page: N+5
+        page_next = program.load_page(future_start + 2 * cfg.BLOCK_N)
+
+        tile_idx += 1
+        drain_start = start_n + cfg.BLOCK_N
+
+    for drain_i in gl.static_range(NUM_BUFFERS):
+        start_n = drain_start + drain_i * cfg.BLOCK_N
+        drain_slot = (tile_idx + drain_i) % NUM_BUFFERS
+
+        ## group l2r_k: N+0
+        async_copy.wait_group(2 * (NUM_BUFFERS - drain_i) - 1)
+        k = program.shared_load_k(k_smem.index(drain_slot))
+
+        ## group compute_qk: N+0
+        qk = program.compute_qk(q, k)
+
+        ## group softmax_pre_v: N+0
+        qk = program.apply_kv_mask(qk, start_n)
+        p, alpha, m_new = program.softmax_part0(qk, m_i)
+
+        ## group l2r_v: N+0
+        async_copy.wait_group(2 * (NUM_BUFFERS - drain_i) - 2)
+        v = program.shared_load_v(v_smem.index(drain_slot))
+
+        ## group softmax_post_v: N+0
+        p, m_i, l_i, acc = program.softmax_part1(acc, l_i, p, alpha, m_new)
+
+        ## group compute_pv: N+0
+        acc = program.compute_pv(p, v, acc)
 
     program.store_split(acc, l_i, m_i)
 
@@ -731,6 +1038,66 @@ class LaunchConfig(NamedTuple):
     window_left: int
 
 
+def _env_flag_enabled(value: str | None) -> bool:
+    if value is None:
+        return False
+    return value.lower() in {"1", "true", "yes", "on", "force"}
+
+
+def _buffering_variant() -> str:
+    return os.environ.get(_BUFFERING_ENV, "").lower()
+
+
+def _double_buffer_min_pages_per_split() -> int:
+    value = os.environ.get(_DOUBLE_BUFFER_MIN_PAGES_ENV)
+    if value is None:
+        return 4
+    try:
+        threshold = int(value)
+    except ValueError:
+        return 4
+    return max(threshold, 2)
+
+
+def _triple_buffer_min_pages_per_split() -> int:
+    value = os.environ.get(_TRIPLE_BUFFER_MIN_PAGES_ENV)
+    if value is None:
+        return 6
+    try:
+        threshold = int(value)
+    except ValueError:
+        return 6
+    return max(threshold, 3)
+
+
+def _use_double_buffer_kernel(config: LaunchConfig, *, max_seqlen_k: int) -> bool:
+    variant = _buffering_variant()
+    flag = os.environ.get(_DOUBLE_BUFFER_ENV)
+    if variant not in {"double", "force-double"} and not _env_flag_enabled(flag):
+        return False
+    if config.is_sliding or config.head_dim != 64 or config.block_n != config.page_size:
+        return False
+    num_pages = (max_seqlen_k + config.page_size - 1) // config.page_size
+    min_pages_per_split = num_pages // config.num_kv_splits
+    force = variant == "force-double" or (flag is not None and flag.lower() == "force")
+    threshold = 2 if force else _double_buffer_min_pages_per_split()
+    return min_pages_per_split >= threshold
+
+
+def _use_triple_buffer_kernel(config: LaunchConfig, *, max_seqlen_k: int) -> bool:
+    variant = _buffering_variant()
+    flag = os.environ.get(_TRIPLE_BUFFER_ENV)
+    if variant not in {"triple", "force-triple"} and not _env_flag_enabled(flag):
+        return False
+    if config.is_sliding or config.head_dim != 64 or config.block_n != config.page_size:
+        return False
+    num_pages = (max_seqlen_k + config.page_size - 1) // config.page_size
+    min_pages_per_split = num_pages // config.num_kv_splits
+    force = variant == "force-triple" or (flag is not None and flag.lower() == "force")
+    threshold = 3 if force else _triple_buffer_min_pages_per_split()
+    return min_pages_per_split >= threshold
+
+
 def get_config(
     *,
     q: torch.Tensor,
@@ -840,7 +1207,13 @@ def gluon_mha_decode_fp16_gfx950(
             config.num_kv_heads * config.num_groups,
             config.num_kv_splits,
         )
-        _mha_decode_fp16[grid](
+        if _use_double_buffer_kernel(config, max_seqlen_k=max_seqlen_k):
+            decode_kernel = _mha_decode_fp16_double_buffer
+        elif _use_triple_buffer_kernel(config, max_seqlen_k=max_seqlen_k):
+            decode_kernel = _mha_decode_fp16_triple_buffer
+        else:
+            decode_kernel = _mha_decode_fp16
+        decode_kernel[grid](
             q,
             k_cache,
             v_cache,
