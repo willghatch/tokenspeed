@@ -605,14 +605,17 @@ def _mha_decode_fp16_double_buffer(
     q = program.load_q()
     m_i, l_i, acc, sink_log2 = program.init_state(q_ptr, False)
 
-    for prologue_slot in gl.static_range(NUM_BUFFERS):
-        start_n = program.split_start + prologue_slot * cfg.BLOCK_N
-        physical_page = program.load_page(start_n)
-        program.issue_load_k(physical_page, k_smem.index(prologue_slot))
-        program.issue_load_v(physical_page, v_smem.index(prologue_slot))
+    ## prologue step 0: reaches steady-state N+3
+    prologue_start = program.split_start
+    physical_page = program.load_page(prologue_start)
+    program.issue_load_k(physical_page, k_smem.index(0))
+    physical_page_next = program.load_page(prologue_start + cfg.BLOCK_N)
+    program.issue_load_v(physical_page, v_smem.index(0))
+    program.issue_load_k(physical_page_next, k_smem.index(1))
+    page_refill = program.load_page(prologue_start + 2 * cfg.BLOCK_N)
+    program.issue_load_v(physical_page_next, v_smem.index(1))
+    page_next = program.load_page(prologue_start + 3 * cfg.BLOCK_N)
 
-    page_refill = program.load_page(program.split_start + NUM_BUFFERS * cfg.BLOCK_N)
-    page_next = program.load_page(program.split_start + (NUM_BUFFERS + 1) * cfg.BLOCK_N)
     tile_idx = 0
     drain_start = program.split_start
     steady_end = program.split_end - NUM_BUFFERS * cfg.BLOCK_N
@@ -752,14 +755,22 @@ def _mha_decode_fp16_triple_buffer(
     q = program.load_q()
     m_i, l_i, acc, sink_log2 = program.init_state(q_ptr, False)
 
-    for prologue_slot in gl.static_range(NUM_BUFFERS):
-        start_n = program.split_start + prologue_slot * cfg.BLOCK_N
-        physical_page = program.load_page(start_n)
-        program.issue_load_k(physical_page, k_smem.index(prologue_slot))
-        program.issue_load_v(physical_page, v_smem.index(prologue_slot))
+    ## prologue step 0: reaches N+2
+    prologue_start = program.split_start
+    physical_page = program.load_page(prologue_start)
+    program.issue_load_k(physical_page, k_smem.index(0))
+    physical_page_next = program.load_page(prologue_start + cfg.BLOCK_N)
+    program.issue_load_v(physical_page, v_smem.index(0))
+    program.issue_load_k(physical_page_next, k_smem.index(1))
+    physical_page_tail = program.load_page(prologue_start + 2 * cfg.BLOCK_N)
+    program.issue_load_v(physical_page_next, v_smem.index(1))
 
-    page_refill = program.load_page(program.split_start + NUM_BUFFERS * cfg.BLOCK_N)
-    page_next = program.load_page(program.split_start + (NUM_BUFFERS + 1) * cfg.BLOCK_N)
+    ## prologue step 1: reaches steady-state N+4
+    program.issue_load_k(physical_page_tail, k_smem.index(2))
+    page_refill = program.load_page(prologue_start + 3 * cfg.BLOCK_N)
+    program.issue_load_v(physical_page_tail, v_smem.index(2))
+    page_next = program.load_page(prologue_start + 4 * cfg.BLOCK_N)
+
     tile_idx = 0
     drain_start = program.split_start
     steady_end = program.split_end - NUM_BUFFERS * cfg.BLOCK_N
