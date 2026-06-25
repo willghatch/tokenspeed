@@ -123,7 +123,7 @@ class AttentionConfig:
             [[512, 8]], [BLOCK_N, HEAD_DIM], [1, 0]
         )
         v_smem_layout = gl.PaddedSharedLayout.with_identity_for(
-            [[512, 32]], [BLOCK_N, HEAD_DIM], [1, 0]
+            [[512, 8]], [BLOCK_N, HEAD_DIM], [1, 0]
         )
         self.SM_SCALE = gl.constexpr(SM_SCALE)
         self.PAGE_TABLE_STRIDE = gl.constexpr(PAGE_TABLE_STRIDE)
@@ -376,6 +376,9 @@ class AttentionProgram:
     @gluon.jit
     def apply_kv_mask(self, qk, start_n):
         cfg = self.cfg
+        if not cfg.IS_SLIDING:
+            if start_n + cfg.BLOCK_N <= self.split_end:
+                return qk
         offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(0, cfg.qk_layout))
         tokens = start_n + offs_n[None, :]
         mask = (tokens >= self.kv_start) & (tokens < self.split_end)
